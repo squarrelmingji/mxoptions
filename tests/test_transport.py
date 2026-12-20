@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -754,6 +755,53 @@ class KeysWhere(unittest.TestCase):
         for name in ("GetAsyncKeyState", "GetKeyState", "GetKeyboardState", "OpenInputDesktop", "user32", "advapi32",
                      "SetWindowsHookExW", "RegisterRawInputDevices"):
             self.assertNotIn(name, used)
+
+
+class DeviceGone(unittest.TestCase):
+    """A device that goes away (Bluetooth dropped) must give its node back, else the kernel's 64 hidraw nodes
+    run out after enough drops and devices that come back get none: the app no longer sees them."""
+
+    def test_the_node_of_a_device_that_went_away_is_closed(self):
+        port = FakePort({0xFF: FakeDevice("Synthetic mouse", kind=device.KIND_MOUSE)}, receiver=False)
+        port.close = mock.Mock()
+        gone = threading.Event()
+        transport = open_fake(port, receiver=False, on_closed=lambda _t: gone.set())
+        with self.assertLogs("mxoptions.hidpp", logging.INFO):
+            port.wake()  # read() gives b"": the device is gone
+            self.assertTrue(gone.wait(2.0))
+        self.assertTrue(transport.closed)
+        transport.close()  # what the engine does on ("closed", transport)
+        port.close.assert_called_once()
+        transport.close()
+        self.assertEqual(port.close.call_count, 2)  # each close reaches the port; the port's own close is safe twice
+
+    @unittest.skipIf(hid_linux is None, "Linux only")
+    def test_a_port_closed_twice_leaves_other_files_alone(self):
+        port = hid_linux.Port(os.devnull)
+        port.close()
+        others = [os.open(os.devnull, os.O_RDONLY) for _ in range(3)]  # may take the numbers just freed
+        try:
+            port.close()
+            for fd in others:
+                os.fstat(fd)  # raises if the second close took it
+        finally:
+            for fd in others:
+                os.close(fd)
+
+    @unittest.skipIf(hid_linux is None, "Linux only")
+    def test_a_request_late_for_a_closed_port_writes_nowhere(self):
+        """A request that got its turn just before the device went away must not write into a file that took the
+        closed node's number meanwhile."""
+        port = hid_linux.Port(os.devnull)
+        port.close()
+        fd, name = tempfile.mkstemp()  # takes the lowest free number: the node's own
+        try:
+            with self.assertRaises(OSError):
+                port.write(bytes(20))
+            self.assertEqual(os.fstat(fd).st_size, 0)  # nothing arrived
+        finally:
+            os.close(fd)
+            os.unlink(name)
 
 
 if __name__ == "__main__":
